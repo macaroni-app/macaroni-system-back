@@ -79,9 +79,7 @@ describe('saleItemsController', () => {
     await saleItemsController.getAll(req as never, res as never)
 
     expect(saleItemsService.getAll).toHaveBeenCalledWith({
-      $expr: {
-        $and: [{ $eq: ['$sale', 'sale-id'] }]
-      }
+      sale: 'sale-id'
     })
   })
 

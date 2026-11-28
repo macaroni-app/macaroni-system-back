@@ -45,11 +45,7 @@ const saleItemsController = {
         ? !all
             ? filters
             : {}
-        : {
-            $expr: {
-              $and: [{ $eq: ['$sale', id] }]
-            }
-          }
+        : { sale: id }
     )
 
     return res.status(200).json({

@@ -3,6 +3,7 @@ import { IUser } from "../models/users";
 import { userService } from "../services/users";
 import { UserPayload } from "../middlewares/validate-token";
 import jwt from "jsonwebtoken";
+import { createHash, randomUUID } from "crypto";
 
 import bcrypt from "bcrypt";
 // import transporter from "../helpers/mailer.js";
@@ -90,13 +91,38 @@ const keepMostRecentRefreshTokens = (
     .map((item) => item.token);
 };
 
-const getMostRecentRefreshToken = (
-  refreshTokens: string[],
-  refreshTokenSecret: string,
-): string | null => {
-  const sorted = keepMostRecentRefreshTokens(refreshTokens, refreshTokenSecret);
-  return sorted.length > 0 ? sorted[0] : null;
-};
+const fingerprint = (token: string) => createHash("sha256").update(token).digest("hex");
+
+function readRefresh(token: unknown) {
+  if (typeof token !== "string") return null;
+  try {
+    const claims = jwt.verify(token, process.env.REFRESH_TOKEN_SECRET ?? "") as jwt.JwtPayload;
+    return claims.id && claims.email ? claims : null;
+  } catch {
+    return null;
+  }
+}
+
+function issueRefresh(user: IUser, parent?: string) {
+  return jwt.sign({
+    id: user.id, email: user.email,
+    sid: parent ? readRefresh(parent)?.sid ?? fingerprint(parent) : randomUUID(),
+    ...(parent && { previous: fingerprint(parent) }),
+  }, process.env.REFRESH_TOKEN_SECRET ?? "", { expiresIn: "1d", jwtid: randomUUID() });
+}
+
+async function accessResponse(res: Response, user: IUser, refresh: string) {
+  const role = await Role.findById(user.role);
+  const accessToken = jwt.sign({
+    firstName: user.firstName, lastName: user.lastName, email: user.email,
+    id: user.id, role: role?.code,
+  }, process.env.ACCESS_TOKEN_SECRET ?? "", { expiresIn: "15m" });
+  res.cookie("jwt", refresh, refreshCookieOptions);
+  return res.json({ accessToken, role: role?.code });
+}
+
+const invalidSession = (res: Response) => res.status(401).json({ code: "SESSION_INVALID" });
+const retryLater = (res: Response) => res.status(503).json({ code: "SESSION_BUSY" });
 
 const usersController = {
   getAll: async (req: Request, res: Response) => {
@@ -135,7 +161,7 @@ const usersController = {
   },
   login: async (req: Request, res: Response): Promise<Response> => {
     const cookies = req.cookies;
-    console.log(`cookie available at login: ${JSON.stringify(cookies)}`);
+
     const foundUser = await userService.getOne({ email: req.body.email });
 
     if (foundUser === undefined || foundUser === null) {
@@ -156,269 +182,60 @@ const usersController = {
       });
     }
 
-    const ACCESS_TOKEN_SECRET = process.env.ACCESS_TOKEN_SECRET ?? "";
-
-    const role = await Role.findOne({ _id: foundUser.role._id });
-
-    const accessToken = jwt.sign(
-      {
-        firstName: foundUser.firstName,
-        lastName: foundUser.lastName,
-        email: foundUser.email,
-        id: foundUser.id,
-        role: role?.code,
-      },
-      ACCESS_TOKEN_SECRET,
-      { expiresIn: "15m" },
-    );
-
-    const REFRESH_TOKEN_SECRET = process.env.REFRESH_TOKEN_SECRET ?? "";
-
-    const newRefreshToken = jwt.sign(
-      {
-        firstName: foundUser.firstName,
-        lastName: foundUser.lastName,
-        email: foundUser.email,
-        id: foundUser.id,
-      },
-      REFRESH_TOKEN_SECRET,
-      { expiresIn: "1d" },
-    );
-
-    const validStoredRefreshTokens = sanitizeRefreshTokensForUser(
-      foundUser.refreshToken,
-      REFRESH_TOKEN_SECRET,
-      String(foundUser.id),
-      foundUser.email,
-    );
-    const newRefreshTokenArray = !cookies?.jwt
-      ? validStoredRefreshTokens
-      : validStoredRefreshTokens.filter((rt: string) => rt !== cookies.jwt);
-
-    if (cookies?.jwt) res.clearCookie("jwt", refreshCookieClearOptions);
-
-    // saving refreshToken with current user
-    const currentUser = {
-      ...foundUser._doc,
-      refreshToken: keepMostRecentRefreshTokens(
-        [...newRefreshTokenArray, newRefreshToken],
-        REFRESH_TOKEN_SECRET,
-      ),
-    };
-    await userService.update(currentUser._id, currentUser);
-    console.log(currentUser);
-    // transporter
-    //   .sendMail({
-    //     from: "Finanzas App sebastianimfeld@gmail.com",
-    //     to: req.body.email,
-    //     subject: "Aviso de inicio de sesión",
-    //     body: "Iniciaste sesión ahora mismo",
-    //   })
-    //   .then((res) => console.log(res));
-
-    res.cookie("jwt", newRefreshToken, refreshCookieOptions);
-
-    return res.json({ accessToken, role: role?.code });
+    const refresh = issueRefresh(foundUser);
+    const secret = process.env.REFRESH_TOKEN_SECRET ?? "";
+    let user = foundUser;
+    for (let attempt = 0; attempt < 4 && user; attempt++) {
+      const valid = sanitizeRefreshTokensForUser(user.refreshToken, secret, String(user.id), user.email);
+      const previous = cookies?.jwt;
+      const oldSession = readRefresh(previous);
+      const remaining = valid.filter(token => token !== previous &&
+        !(oldSession && readRefresh(token)?.sid === (oldSession.sid ?? fingerprint(previous))));
+      const next = keepMostRecentRefreshTokens([refresh, ...remaining], secret);
+      if (await userService.replaceRefreshTokens(user, next)) return accessResponse(res, user, refresh);
+      user = await userService.getOne({ _id: foundUser._id });
+    }
+    return retryLater(res);
   },
   refreshToken: async (req: Request, res: Response): Promise<Response> => {
-    const cookies = req.cookies;
-    const hasCookies: boolean = req.cookies?.jwt;
-
-    if (!hasCookies) return res.sendStatus(401);
-
-    const refreshToken = cookies.jwt;
-
-    const foundUser = await userService.getOne({ refreshToken });
-
-    // Detected refresh token reuse!
-
-    const REFRESH_TOKEN_SECRET = process.env.REFRESH_TOKEN_SECRET ?? "";
-    const ACCESS_TOKEN_SECRET = process.env.ACCESS_TOKEN_SECRET ?? "";
-
-    let decoded;
-
-    if (foundUser === undefined || foundUser === null) {
-      try {
-        decoded = jwt.verify(
-          refreshToken,
-          REFRESH_TOKEN_SECRET,
-        ) as UserPayload & jwt.JwtPayload;
-        console.log(
-          "Refresh token not found in DB. Possible reuse or concurrent refresh.",
-        );
-        console.log(`User email from token: ${decoded.email}`);
-
-        const tokenOwner = await userService.getOne({
-          email: decoded.email,
-          _id: decoded.id,
+    const token = req.cookies?.jwt;
+    const claims = readRefresh(token);
+    if (!claims) return invalidSession(res);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const user = await userService.getOne({ _id: claims.id, email: claims.email });
+      if (!user) return invalidSession(res);
+      const tokens: string[] = [].concat(user.refreshToken ?? []);
+      if (!tokens.includes(token)) {
+        const previous = fingerprint(token);
+        const successor = tokens.find(candidate => {
+          const next = readRefresh(candidate);
+          return next?.previous === previous && typeof next.iat === "number" &&
+            Math.floor(Date.now() / 1000) - next.iat <= CONCURRENT_REFRESH_GRACE_SECONDS;
         });
-
-        if (tokenOwner !== undefined && tokenOwner !== null) {
-          const validOwnerRefreshTokens = sanitizeRefreshTokensForUser(
-            tokenOwner.refreshToken,
-            REFRESH_TOKEN_SECRET,
-            String(tokenOwner.id),
-            tokenOwner.email,
-          );
-
-          const tokenIssuedAt =
-            typeof decoded.iat === "number" ? decoded.iat : 0;
-          const tokenAgeSeconds =
-            tokenIssuedAt > 0
-              ? Math.floor(Date.now() / 1000) - tokenIssuedAt
-              : Number.MAX_SAFE_INTEGER;
-
-          if (
-            tokenAgeSeconds <= CONCURRENT_REFRESH_GRACE_SECONDS &&
-            validOwnerRefreshTokens.length > 0
-          ) {
-            const latestRefreshToken = getMostRecentRefreshToken(
-              validOwnerRefreshTokens,
-              REFRESH_TOKEN_SECRET,
-            );
-            const role = await Role.findOne({ _id: tokenOwner.role._id });
-
-            const accessToken = jwt.sign(
-              {
-                firstName: tokenOwner.firstName,
-                lastName: tokenOwner.lastName,
-                email: tokenOwner.email,
-                id: tokenOwner.id,
-                role: role?.code,
-              },
-              ACCESS_TOKEN_SECRET,
-              { expiresIn: "15m" },
-            );
-
-            if (latestRefreshToken !== null) {
-              res.cookie("jwt", latestRefreshToken, refreshCookieOptions);
-            }
-
-            return res.json({ accessToken, role: role?.code });
-          }
-        }
-      } catch (error) {
-        if (error) {
-          return res.status(403).json({
-            status: 403,
-            message: "Forbidden",
-          });
-        }
+        return successor ? accessResponse(res, user, successor) : invalidSession(res);
       }
-      return res.status(403).json({
-        status: 403,
-        message: "Forbidden",
-      });
-    }
-
-    const validStoredRefreshTokens = sanitizeRefreshTokensForUser(
-      foundUser.refreshToken,
-      REFRESH_TOKEN_SECRET,
-      String(foundUser.id),
-      foundUser.email,
-    );
-    const newRefreshTokenArray = validStoredRefreshTokens.filter(
-      (rt: string) => rt !== refreshToken,
-    );
-
-    try {
-      decoded = jwt.verify(refreshToken, REFRESH_TOKEN_SECRET) as UserPayload;
-    } catch (error) {
-      if (error) {
-        console.log("Expired refresh token detected at refresh endpoint");
-        const currentUser = {
-          ...foundUser._doc,
-          refreshToken: [...newRefreshTokenArray],
-        };
-        await userService.update(foundUser._id, currentUser);
-        console.log(currentUser);
-      }
-      if (error || foundUser.email !== decoded?.email) {
-        return res.sendStatus(403);
+      const next = issueRefresh(user, token);
+      if (await userService.replaceRefreshTokens(user, tokens.map(t => t === token ? next : t))) {
+        return accessResponse(res, user, next);
       }
     }
-
-    const role = await Role.findOne({ _id: foundUser.role._id });
-
-    const accessToken = jwt.sign(
-      {
-        firstName: decoded?.firstName,
-        lastName: decoded?.lastName,
-        email: decoded?.email,
-        id: decoded?.id,
-        role: role?.code,
-      },
-      ACCESS_TOKEN_SECRET,
-      { expiresIn: "15m" },
-    );
-
-    const newRefreshToken = jwt.sign(
-      {
-        firstName: foundUser.firstName,
-        lastName: foundUser.lastName,
-        email: foundUser.email,
-        id: foundUser.id,
-      },
-      REFRESH_TOKEN_SECRET,
-      { expiresIn: "1d" },
-    );
-
-    // saving refreshToken with current user
-    const currentUser = {
-      ...foundUser._doc,
-      refreshToken: keepMostRecentRefreshTokens(
-        [...newRefreshTokenArray, newRefreshToken],
-        REFRESH_TOKEN_SECRET,
-      ),
-    };
-    await userService.update(currentUser._id, currentUser);
-    console.log("refresh token updated in db: ", currentUser);
-
-    res.cookie("jwt", newRefreshToken, refreshCookieOptions);
-
-    return res.json({ accessToken, role: role?.code });
+    return retryLater(res);
   },
   logout: async (req: Request, res: Response): Promise<Response> => {
-    // on client, also delete the accessToken
-    const cookies = req.cookies;
-
-    const hasCookies: boolean = req.cookies?.jwt;
-
-    if (!hasCookies) return res.sendStatus(204); // No content
-
-    const refreshToken = cookies.jwt;
-    const REFRESH_TOKEN_SECRET = process.env.REFRESH_TOKEN_SECRET ?? "";
-
-    // Is refreshToken in db?
-    const foundUser = await userService.getOne({ refreshToken });
-
-    if (foundUser === undefined || foundUser === null) {
-      res.clearCookie("jwt", {
-        ...refreshCookieClearOptions,
-      });
-      return res.sendStatus(204);
+    const token = req.cookies?.jwt;
+    const claims = readRefresh(token);
+    if (claims) {
+      const sid = claims.sid ?? fingerprint(token);
+      for (let attempt = 0; ; attempt++) {
+        const user = await userService.getOne({ _id: claims.id, email: claims.email });
+        if (!user) break;
+        const tokens: string[] = [].concat(user.refreshToken ?? []);
+        const remaining = tokens.filter(t => t !== token && readRefresh(t)?.sid !== sid);
+        if (remaining.length === tokens.length || await userService.replaceRefreshTokens(user, remaining)) break;
+        if (attempt >= 3) return retryLater(res);
+      }
     }
-
-    // Delete refreshToken in db
-    const validStoredRefreshTokens = sanitizeRefreshTokensForUser(
-      foundUser.refreshToken,
-      REFRESH_TOKEN_SECRET,
-      String(foundUser.id),
-      foundUser.email,
-    );
-    const currentUser = {
-      ...foundUser._doc,
-      refreshToken: validStoredRefreshTokens.filter(
-        (rt: string) => rt !== refreshToken,
-      ),
-    };
-    await userService.update(currentUser._id, currentUser);
-    console.log(currentUser);
-
-    res.clearCookie("jwt", {
-      ...refreshCookieClearOptions,
-    });
-
+    res.clearCookie("jwt", refreshCookieClearOptions);
     return res.sendStatus(204);
   },
   store: async (req: Request, res: Response): Promise<Response> => {

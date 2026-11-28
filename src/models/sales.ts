@@ -143,6 +143,8 @@ const saleSchema = new Schema({
   }
 })
 
+saleSchema.index({ isDeleted: 1, createdAt: 1, sortingDate: -1, _id: -1 })
+
 const Sale = model<ISale>('sale', saleSchema)
 
 export default Sale

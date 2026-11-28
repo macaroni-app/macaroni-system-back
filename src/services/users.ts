@@ -3,6 +3,21 @@ import User, { IUser } from '../models/users'
 import { UserType } from '../schemas/users'
 
 export const userService = {
+  // Match the snapshot before writing so one tab/device cannot undo another rotation or logout.
+  replaceRefreshTokens: async (user: IUser, next: string[]) => {
+    const previous = [user.refreshToken ?? []].flat()
+    const result = await User.updateOne({
+      _id: user._id,
+      $expr: { $eq: [
+        { $cond: [
+          { $isArray: '$refreshToken' }, '$refreshToken',
+          { $cond: [{ $eq: [{ $type: '$refreshToken' }, 'string'] }, ['$refreshToken'], []] }
+        ] },
+        { $literal: previous }
+      ] }
+    }, { $set: { refreshToken: next } })
+    return result.matchedCount === 1
+  },
   getAll: (options: FilterQuery<UserType>) => {
     try {
       return User.find({ ...options }).select('_id firstName lastName email password createdAt isActive').populate({ path: 'role', select: 'name code' }).sort({ sortingDate: -1 })

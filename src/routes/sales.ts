@@ -1,5 +1,8 @@
-import { RequestHandler, Router } from 'express'
+import { NextFunction, Request, Response, RequestHandler, Router } from 'express'
 
+import { salesService } from '../services/sales'
+import { SalesListSchema } from '../schemas/sales'
+import { RoleCodes } from '../config/rolesCodes'
 import salesController from '../controllers/sales'
 
 import verifyToken from '../middlewares/validate-token'
@@ -14,6 +17,24 @@ const salesRouter = Router()
 
 // GET - http://localhost:3000/api/v1/sales
 salesRouter.get('/', [verifyToken as RequestHandler, verifyRole(ProfileBase.sales.view), schemaValidator(GetSaleSchema)], salesController.getAll as RequestHandler)
+
+const listAccess = [verifyToken as RequestHandler, verifyRole(ProfileBase.sales.view), schemaValidator(SalesListSchema)]
+
+salesRouter.get('/page', listAccess, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { startDate, endDate, page } = req.query
+    const data = await salesService.page(String(startDate), String(endDate), Number(page ?? 1))
+    res.json({ data })
+  } catch (error) { next(error) }
+})
+
+salesRouter.get('/summary', listAccess, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { startDate, endDate } = req.query
+    const showAmounts = [RoleCodes.ADMIN, RoleCodes.SUPERVISOR].includes(Number(req.role))
+    res.json(await salesService.summary(String(startDate), String(endDate), showAmounts))
+  } catch (error) { next(error) }
+})
 
 // GET - http://localhost:3000/api/v1/sales/:id
 salesRouter.get('/:id', [verifyToken as RequestHandler, verifyRole(ProfileBase.sales.view), schemaValidator(GetSaleSchema)], salesController.getOne as RequestHandler)

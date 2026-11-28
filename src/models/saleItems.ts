@@ -113,6 +113,8 @@ const saleItemSchema = new Schema({
   }
 })
 
+saleItemSchema.index({ sale: 1 })
+
 const SaleItem = model<ISaleItem>('saleItems', saleItemSchema)
 
 export default SaleItem

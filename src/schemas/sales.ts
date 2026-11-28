@@ -46,6 +46,21 @@ export const GetSaleSchema = z.object({
   })
 })
 
+const calendarDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(value => {
+  const date = new Date(value)
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value
+}, 'Fecha inválida')
+
+const dateRange = z.object({
+  startDate: calendarDate,
+  endDate: calendarDate
+})
+
+export const SalesListSchema = z.object({
+  query: dateRange.extend({ page: z.string().regex(/^[1-9]\d{0,8}$/).optional() })
+    .refine(range => range.startDate <= range.endDate, 'Rango de fechas inválido')
+})
+
 export const DeleteSaleSchema = z.object({
   params: z.object({
     id: z.string().min(24).max(24)
