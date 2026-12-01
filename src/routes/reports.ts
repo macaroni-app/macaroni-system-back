@@ -17,6 +17,8 @@ import ProfileBase from '../permissions/ProfileBase'
 
 const reportsRouter = Router()
 
+reportsRouter.get('/monthly-billing', [verifyToken as RequestHandler, verifyRole(ProfileBase.dashboard.stats)], reportsController.getMonthlyBilling as RequestHandler)
+
 // GET - http://localhost:3000/api/v1/reports/sales
 reportsRouter.get('/sales', [verifyToken as RequestHandler, verifyRole(ProfileBase.sales.view), schemaValidator(GetSaleSchema)], reportsController.getAllSales as RequestHandler)
 // GET - http://localhost:3000/api/v1/reports/saleItems

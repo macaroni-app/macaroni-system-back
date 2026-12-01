@@ -1,6 +1,7 @@
 import { RoleCodes } from '../config/rolesCodes'
 
 const ProfileBase = {
+  dashboard: { stats: [RoleCodes.ADMIN, RoleCodes.SUPERVISOR] },
   routes: {
     view: [RoleCodes.ADMIN, RoleCodes.SUPERVISOR, RoleCodes.SELLER]
   },

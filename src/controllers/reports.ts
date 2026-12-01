@@ -14,6 +14,13 @@ import { calculateDates } from '../libs/utils'
 import { IInventoryTransaction } from '../models/inventoryTransactions'
 
 const reportsController = {
+  getMonthlyBilling: async (_req: Request, res: Response): Promise<Response> => {
+    try {
+      return res.json({ data: await reportService.getMonthlyBilling() })
+    } catch {
+      return res.status(500).json({ message: 'No se pudo cargar la facturación mensual.' })
+    }
+  },
   getAllSales: async (req: Request<{}, {}, {}, GetSaleQueryType>, res: Response): Promise<Response> => {
     const { id } = req.query
 

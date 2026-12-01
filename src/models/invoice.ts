@@ -73,6 +73,8 @@ const invoiceSchema = new Schema({
   }
 })
 
+invoiceSchema.index({ cuit: 1, cbteFch: 1 })
+
 const Invoice = model<IInvoice>('invoice', invoiceSchema)
 
 export default Invoice
